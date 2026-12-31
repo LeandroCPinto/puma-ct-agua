@@ -12,9 +12,13 @@ Verificações:
     parado      zeros há 24 h ou mais até o último ponto (o exportar.py marca
                 como "sem registro" e o diário não enxerga). Avisa ao começar,
                 repete a cada 12 h e avisa quando a medição volta.
-    diário      total de ontem comparado com a mediana do mesmo dia da semana
-                nas 6 semanas anteriores; avisa acima de 2× ou abaixo de 0,5×.
-                Em feriado só avisa o consumo alto.
+    diário      total de ontem comparado com a mediana dos 6 últimos dias do
+                mesmo dia da semana e do mesmo tipo (letivo ou férias, conforme
+                data/calendario.json), até 1 ano atrás; avisa acima de 2× ou
+                abaixo de 0,5×. Em feriado e nas férias só avisa o consumo alto
+                (medidor travado nas férias aparece no "parado").
+    calendário  avisa 1 vez por semana se o último semestre do calendario.json
+                terminou há mais de 60 dias: sem o próximo, tudo vira férias.
     madrugada   média das 2h às 5h da última noite acima de 3× a mediana das
                 30 noites anteriores (e pelo menos +0,03 m³/h): possível vazamento.
 
@@ -49,6 +53,8 @@ SEM_DADO_H = 6
 DIAS = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
 REPETIR_SEM_DADO_H = 12
 SEMANAS_REF = 6
+CALENDARIO_VENCE_D = 60
+BUSCA_REF_SEMANAS = 53     # até onde procurar dias do mesmo tipo (letivo/férias)
 NOITES_REF = 30
 
 
@@ -89,9 +95,24 @@ def carregar_serie():
     return {t0 + timedelta(hours=i): x for i, x in enumerate(c["v"])}
 
 
-def feriados():
+def calendario():
+    """Devolve (feriados, letivo), onde letivo(dia) diz se o dia cai num semestre."""
     cal = json.loads((DATA / "calendario.json").read_text(encoding="utf-8"))
-    return set(cal.get("feriados_no_letivo", []))
+    fer = set(cal.get("feriados_no_letivo", [])) | set(cal.get("feriados_fora_letivo", []))
+    periodos = [(ini, fim) for _, ini, fim in cal["periodos_letivos"]]
+    return fer, lambda d: any(ini <= d.isoformat() <= fim for ini, fim in periodos)
+
+
+def referencia(tot, dia, fer, letivo):
+    """Totais dos últimos SEMANAS_REF dias comparáveis com `dia`."""
+    ref = []
+    for k in range(1, BUSCA_REF_SEMANAS + 1):
+        d = dia - timedelta(weeks=k)
+        if d in tot and d.isoformat() not in fer and letivo(d) == letivo(dia):
+            ref.append(tot[d])
+            if len(ref) == SEMANAS_REF:
+                break
+    return ref
 
 
 def totais_diarios(serie):
@@ -150,11 +171,11 @@ def verificar_diario(cfg, estado, ultimo, seco):
     if estado.get("diario_verificado") == ontem.isoformat():
         return
     tot = totais_diarios(carregar_serie())
-    fer = feriados()
+    fer, letivo = calendario()
     fator = float(cfg.get("ALERTA_FATOR", 2))
     if ontem in tot:
-        ref = [tot[d] for k in range(1, SEMANAS_REF + 1)
-               if (d := ontem - timedelta(weeks=k)) in tot and d.isoformat() not in fer]
+        ref = referencia(tot, ontem, fer, letivo)
+        tipo = "letivo" if letivo(ontem) else "de férias"
         if len(ref) >= 4 and (med := st.median(ref)) > 0.2:
             x = tot[ontem]
             feriado = ontem.isoformat() in fer
@@ -162,13 +183,29 @@ def verificar_diario(cfg, estado, ultimo, seco):
             if x > fator * med:
                 notificar(cfg, "Consumo alto no Hidrômetro 1",
                           f"{dia}: {x:.2f} m³, {x / med:.1f}× a mediana do mesmo dia "
-                          f"da semana ({med:.2f} m³).", tags=("chart_with_upwards_trend",), seco=seco)
-            elif x < med / fator and not feriado:
+                          f"da semana em período {tipo} ({med:.2f} m³).", tags=("chart_with_upwards_trend",), seco=seco)
+            elif x < med / fator and not feriado and letivo(ontem):
                 notificar(cfg, "Consumo baixo no Hidrômetro 1",
                           f"{dia}: {x:.2f} m³, {x / med:.0%} da mediana do mesmo dia "
-                          f"da semana ({med:.2f} m³). Medidor travado?",
+                          f"da semana em período {tipo} ({med:.2f} m³). Medidor travado?",
                           prioridade=3, tags=("chart_with_downwards_trend",), seco=seco)
     estado["diario_verificado"] = ontem.isoformat()
+
+
+def verificar_calendario(cfg, estado, agora, seco):
+    cal = json.loads((DATA / "calendario.json").read_text(encoding="utf-8"))
+    fim = max(p[2] for p in cal["periodos_letivos"])
+    s = estado.setdefault("calendario", {})
+    if (agora.date() - datetime.fromisoformat(fim).date()).days <= CALENDARIO_VENCE_D:
+        s.pop("avisado_em", None)
+        return
+    avisado = s.get("avisado_em")
+    if not avisado or agora - datetime.fromisoformat(avisado) >= timedelta(days=7):
+        notificar(cfg, "Atualizar calendário do Hidrômetro 1",
+                  f"O último semestre em data/calendario.json terminou em {fim}. Inclua o próximo: "
+                  "até lá o alerta trata todos os dias como férias.",
+                  prioridade=3, tags=("calendar",), seco=seco)
+        s["avisado_em"] = agora.isoformat(timespec="seconds")
 
 
 def verificar_madrugada(cfg, estado, ultimo, seco):
@@ -212,6 +249,7 @@ def main():
     verificar_parado(cfg, estado, agora, ultimo, args.seco)
     verificar_diario(cfg, estado, ultimo, args.seco)
     verificar_madrugada(cfg, estado, ultimo, args.seco)
+    verificar_calendario(cfg, estado, agora, args.seco)
     if not args.seco:
         ESTADO.parent.mkdir(parents=True, exist_ok=True)
         ESTADO.write_text(json.dumps(estado, indent=1), encoding="utf-8")

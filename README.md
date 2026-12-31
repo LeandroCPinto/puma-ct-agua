@@ -51,8 +51,9 @@ O `baixar.py` veio do `download_auto2.py` da pasta Hidrometro1, que o cron não 
 `alerta.py` roda no cron do ryzen7 às :25 (depois do `atualizar.sh`), lê `data/*.json` e manda notificações pelo [ntfy](https://ntfy.sh):
 
 - **sem dados:** último ponto com mais de 6 h; repete a cada 12 h e avisa quando volta;
-- **consumo diário:** total de ontem acima de 2× ou abaixo de 0,5× a mediana do mesmo dia da semana nas 6 semanas anteriores (em feriado só avisa o alto);
-- **possível vazamento:** média das 2h às 5h acima de 3× a mediana das 30 noites anteriores.
+- **consumo diário:** total de ontem acima de 2× ou abaixo de 0,5× a mediana dos 6 últimos dias do mesmo dia da semana e do mesmo tipo, letivo ou férias (em feriado e nas férias só avisa o alto);
+- **possível vazamento:** média das 2h às 5h acima de 3× a mediana das 30 noites anteriores;
+- **calendário vencido:** último semestre de `data/calendario.json` terminou há mais de 60 dias; é preciso incluir o próximo.
 
 O limite de 20% não serve: o consumo é baixo e irregular, e no histórico 77% dos dias fugiram mais de 20% da referência.
 
